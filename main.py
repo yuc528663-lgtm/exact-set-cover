@@ -119,7 +119,11 @@ def solve_one(universe, masks):
     best = [min([greedy()] + [greedy(f) for f in masks[:10]])]
     seen = {}  # uncovered -> shallowest depth visited
 
-    def dfs(uncovered, depth):
+    # Hot recursive search: bind closure lookups as default arguments
+    # (fast locals) instead of cell lookups on every node.
+    def dfs(uncovered, depth, bound=bound, pack_pairs=pack_pairs,
+            elem_order=elem_order, seen=seen, seen_get=seen.get,
+            best=best):
         if not uncovered:
             if depth < best[0]:
                 best[0] = depth
@@ -138,7 +142,7 @@ def solve_one(universe, masks):
                 rest &= ~reach
                 if not rest:
                     break
-        if seen.get(uncovered, 999) <= depth:
+        if seen_get(uncovered, 999) <= depth:
             return
         seen[uncovered] = depth
         branch = None
