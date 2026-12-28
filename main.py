@@ -8,13 +8,16 @@ The make.fun grader gives each test as the only file in /input/<id>.in
 and reads the answer from /output/<id>.out; stdin is empty there.
 Locally (no /input file) the program reads stdin and writes stdout.
 
-Method: lower bound first, then a depth-first decision search
-"can k subsets cover?" for k = lower bound, lower bound + 1, ...
-up to the greedy cover size. Branching picks the uncovered element
-covered by the fewest subsets; a packing bound (uncovered elements
-no two of which share a subset each need their own subset) and the
-size bound prune. Duplicate, empty and dominated subsets are removed
-up front. Standard library only, no network.
+Method: essential subsets are forced and dominated subsets dropped,
+then branch-and-bound. The upper bound is greedy, retried with each
+of the ten largest subsets forced first. Nodes prune on a size bound
+(the r largest subsets cover at most prefix[r] elements) and a
+packing bound (uncovered elements no two of which share a subset
+each need their own subset), scanned in order of smallest
+co-occurrence set. Branching picks the uncovered element covered by
+the fewest subsets and skips branch options dominated by another
+option on the uncovered set. Visited uncovered sets are memoised
+with the shallowest depth seen. Standard library only, no network.
 """
 import os
 import sys
@@ -31,89 +34,136 @@ def solve_one(universe, masks):
         union |= m
     if union != universe:
         return -1
-    # Drop dominated subsets (a subset of another is never needed).
-    masks.sort(key=lambda m: -m.bit_count())
-    kept = []
-    for m in masks:
-        if not any(m | k == k for k in kept):
-            kept.append(m)
-    masks = kept
-    max_size = masks[0].bit_count()
 
-    # Subsets covering each element, and co-occurrence masks.
+    forced = 0
+    while True:
+        # Drop dominated subsets (a subset of another is never needed).
+        masks.sort(key=int.bit_count, reverse=True)
+        kept = []
+        for m in masks:
+            if not any(m | k == k for k in kept):
+                kept.append(m)
+        masks = kept
+        if not universe:
+            return forced
+        # Force subsets that uniquely cover some element.
+        cover_count = {}
+        sole = {}
+        for m in masks:
+            rest = m & universe
+            while rest:
+                bit = rest & -rest
+                rest ^= bit
+                cover_count[bit] = cover_count.get(bit, 0) + 1
+                sole[bit] = m
+        essentials = {sole[b] for b, c in cover_count.items() if c == 1}
+        if not essentials:
+            break
+        for m in essentials:
+            universe &= ~m
+            forced += 1
+        masks = list({m & universe for m in masks if m & universe})
+        if not universe:
+            return forced
+
+    sizes = sorted((m.bit_count() for m in masks), reverse=True)
+    prefix = [0]
+    for s in sizes:
+        prefix.append(prefix[-1] + s)
+    # bound[c] = fewest subsets that could cover c elements.
+    bound = [0] * (universe.bit_count() + 1)
+    r = 0
+    for c in range(len(bound)):
+        while prefix[r] < c:
+            r += 1
+        bound[c] = r
+
     by_elem = {}
+    co = {}
     rest = universe
     while rest:
         bit = rest & -rest
         rest ^= bit
-        by_elem[bit] = [m for m in masks if m & bit]
-    co = {}
-    for bit, options in by_elem.items():
+        options = tuple(m for m in masks if m & bit)
+        by_elem[bit] = options
         reach = 0
         for m in options:
             reach |= m
         co[bit] = reach
+    # Packing scan order: smallest co-occurrence set first.
+    pack_pairs = tuple((b, co[b]) for b in
+                       sorted(by_elem, key=lambda b: co[b].bit_count()))
+    # Branch scan order: fewest covering subsets first, so the first
+    # uncovered element in this order is the branch element.
+    elem_order = tuple((b, by_elem[b]) for b in
+                       sorted(by_elem, key=lambda b: len(by_elem[b])))
 
-    def packing_bound(uncovered):
+    def greedy(first=None):
+        uncovered = universe
         count = 0
-        rest = uncovered
-        while rest:
-            bit = rest & -rest
-            count += 1
-            rest &= ~co[bit]
-        return count
-
-    # Greedy upper bound, retried with each subset forced first.
-    def greedy(uncovered, count):
+        if first is not None:
+            uncovered &= ~first
+            count = 1
         while uncovered:
-            pick = max(masks, key=lambda m: (m & uncovered).bit_count())
+            pick = 0
+            best_count = -1
+            for m in masks:
+                c = (m & uncovered).bit_count()
+                if c > best_count:
+                    best_count = c
+                    pick = m
             uncovered &= ~pick
             count += 1
         return count
 
-    upper = greedy(universe, 0)
+    best = [min([greedy()] + [greedy(f) for f in masks[:10]])]
+    seen = {}  # uncovered -> shallowest depth visited
 
-    lower = max(-(-universe.bit_count() // max_size),
-                packing_bound(universe))
-
-    # Decision search: can `remaining` subsets cover `uncovered`?
-    failed = set()
-
-    def can_cover(uncovered, remaining):
+    def dfs(uncovered, depth):
         if not uncovered:
-            return True
-        if remaining == 0:
-            return False
-        if -(-uncovered.bit_count() // max_size) > remaining:
-            return False
-        if packing_bound(uncovered) > remaining:
-            return False
-        key = (uncovered, remaining)
-        if key in failed:
-            return False
-        # Branch on the uncovered element with fewest covering subsets.
+            if depth < best[0]:
+                best[0] = depth
+            return
+        if depth + bound[uncovered.bit_count()] >= best[0]:
+            return
+        # Packing bound, with early exit once it cannot prune less.
+        limit = best[0] - depth
+        count = 0
         rest = uncovered
-        branch_options = None
-        while rest:
-            bit = rest & -rest
-            rest ^= bit
-            options = by_elem[bit]
-            if branch_options is None or len(options) < len(branch_options):
-                branch_options = options
-                if len(options) == 1:
+        for bit, reach in pack_pairs:
+            if rest & bit:
+                count += 1
+                if count >= limit:
+                    return
+                rest &= ~reach
+                if not rest:
                     break
-        ordered = sorted(branch_options,
-                         key=lambda m: -(m & uncovered).bit_count())
-        for m in ordered:
-            if can_cover(uncovered & ~m, remaining - 1):
-                return True
-        failed.add(key)
-        return False
+        if seen.get(uncovered, 999) <= depth:
+            return
+        seen[uncovered] = depth
+        branch = None
+        for bit, options in elem_order:
+            if uncovered & bit:
+                branch = options
+                break
+        # Keep only options not dominated on the uncovered set,
+        # best coverage first.
+        scored = sorted((m & uncovered for m in branch),
+                        key=int.bit_count, reverse=True)
+        options = []
+        for m in scored:
+            dominated = False
+            for o in options:
+                if m | o == o:
+                    dominated = True
+                    break
+            if not dominated:
+                options.append(m)
+        for m in options:
+            dfs(uncovered & ~m, depth + 1)
 
-    for k in range(lower, upper):
-        if can_cover(universe, k):
-            return k
-    return upper
+    dfs(universe, 0)
+    return forced + best[0]
 
 
 def solve(data):
