@@ -10,14 +10,24 @@ Locally (no /input file) the program reads stdin and writes stdout.
 
 Method: essential subsets are forced and dominated subsets dropped,
 then branch-and-bound. The upper bound is greedy, retried with each
-of the ten largest subsets forced first. Nodes prune on a size bound
-(the r largest subsets cover at most prefix[r] elements) and a
-packing bound (uncovered elements no two of which share a subset
-each need their own subset), scanned in order of smallest
-co-occurrence set. Branching picks the uncovered element covered by
-the fewest subsets and skips branch options dominated by another
-option on the uncovered set. Visited uncovered sets are memoised
-with the shallowest depth seen. Standard library only, no network.
+of the ten largest subsets forced first (subsets are re-sorted by
+size after forcing, since the essential-subset reduction rebuilds
+them through a set and loses the order); greedy stops scanning as
+soon as a subset covers everything still uncovered, since no later
+subset can beat that. Nodes prune on a size bound (the r largest
+subsets cover at most prefix[r] elements) and a packing bound
+(uncovered elements no two of which share a subset each need their
+own subset), scanned in order of smallest co-occurrence set.
+Branching picks the uncovered element covered by the fewest subsets
+and skips branch options dominated by another option on the
+uncovered set. Visited uncovered sets are memoised with the
+shallowest depth seen, and that memo is checked before the packing
+scan so a revisited node is pruned without paying for the scan.
+The recursive search binds its closure lookups (bound table,
+packing pairs, branch order, memo dict and its bound ``get``
+method, and the incumbent) as default arguments, so the hot loop
+reads fast locals instead of cell variables on every node.
+Standard library only, no network.
 """
 import os
 import sys
@@ -66,7 +76,11 @@ def solve_one(universe, masks):
         if not universe:
             return forced
 
-    sizes = sorted((m.bit_count() for m in masks), reverse=True)
+    # Largest first: greedy tie-breaks and the forced-first retries
+    # below both want the biggest subsets at the front, and the size
+    # list for the bound then needs no second sort.
+    masks.sort(key=int.bit_count, reverse=True)
+    sizes = [m.bit_count() for m in masks]
     prefix = [0]
     for s in sizes:
         prefix.append(prefix[-1] + s)
@@ -107,11 +121,14 @@ def solve_one(universe, masks):
         while uncovered:
             pick = 0
             best_count = -1
+            remaining = uncovered.bit_count()
             for m in masks:
                 c = (m & uncovered).bit_count()
                 if c > best_count:
                     best_count = c
                     pick = m
+                    if c == remaining:
+                        break
             uncovered &= ~pick
             count += 1
         return count
@@ -130,6 +147,9 @@ def solve_one(universe, masks):
             return
         if depth + bound[uncovered.bit_count()] >= best[0]:
             return
+        if seen_get(uncovered, 999) <= depth:
+            return
+        seen[uncovered] = depth
         # Packing bound, with early exit once it cannot prune less.
         limit = best[0] - depth
         count = 0
@@ -142,9 +162,6 @@ def solve_one(universe, masks):
                 rest &= ~reach
                 if not rest:
                     break
-        if seen_get(uncovered, 999) <= depth:
-            return
-        seen[uncovered] = depth
         branch = None
         for bit, options in elem_order:
             if uncovered & bit:
@@ -154,15 +171,20 @@ def solve_one(universe, masks):
         # best coverage first.
         scored = sorted((m & uncovered for m in branch),
                         key=int.bit_count, reverse=True)
-        options = []
-        for m in scored:
-            dominated = False
-            for o in options:
-                if m | o == o:
-                    dominated = True
-                    break
-            if not dominated:
-                options.append(m)
+        if scored[0] == uncovered:
+            # One option finishes the cover; every other option is
+            # dominated by it, so skip the filtering pass entirely.
+            options = scored[:1]
+        else:
+            options = []
+            for m in scored:
+                dominated = False
+                for o in options:
+                    if m | o == o:
+                        dominated = True
+                        break
+                if not dominated:
+                    options.append(m)
         for m in options:
             dfs(uncovered & ~m, depth + 1)
 
